@@ -9,6 +9,12 @@ pub const SAMPLE_RATE: u32 = 48_000;
 const BIT_RATE: usize = 128_000;
 const PACKED_FLOAT: Sample = Sample::F32(sample::Type::Packed);
 const NANOSECONDS: i128 = 1_000_000_000;
+/// Allow one Opus frame of jitter in graph timestamps.
+const JITTER_NS: i128 = 20_000_000;
+/// The microphone clock may differ from the graph clock by one part in this many (200 ppm).
+const DRIFT_TOLERANCE: i128 = 5_000;
+/// The most silence to encode for one gap. The timestamps skip the rest.
+const LONGEST_SILENCE: usize = 10 * SAMPLE_RATE as usize;
 
 /// Mono or stereo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +47,8 @@ pub struct AudioTrack {
     pending: Vec<f32>,
     /// Samples per channel from the start of the recording to `pending[0]`.
     position: Option<i64>,
+    /// Estimated difference between the microphone and graph clocks.
+    drift_ns: i128,
 }
 
 // SAFETY: the encoder and its frame are owned here and used from one thread at a time.
@@ -65,6 +73,7 @@ impl AudioTrack {
             channels: channels.count(),
             pending: Vec::with_capacity(frame_samples * channels.count() * 2),
             position: None,
+            drift_ns: 0,
         })
     }
 
@@ -73,15 +82,21 @@ impl AudioTrack {
     }
 
     /// Adds `samples` captured `offset_ns` after the first video frame. Sound
-    /// from before the first frame is dropped.
+    /// from before the first frame is dropped, and silence replaces lost sound.
     pub fn push(
         &mut self,
         samples: &[f32],
         offset_ns: i128,
         sink: &mut dyn PacketSink,
     ) -> Result<(), RecordError> {
+        if samples.is_empty() {
+            return Ok(());
+        }
         let samples = match self.position {
-            Some(_) => samples,
+            Some(position) => {
+                self.fill_gap(position, samples.len(), offset_ns, sink)?;
+                samples
+            }
             None => {
                 let start = offset_ns * i128::from(SAMPLE_RATE) / NANOSECONDS;
                 let skipped = usize::try_from(-start.min(0)).unwrap_or(usize::MAX);
@@ -100,6 +115,57 @@ impl AudioTrack {
             consumed += frame_len;
         }
         self.pending.drain(..consumed);
+        Ok(())
+    }
+
+    /// Adds the silence that puts a block of `block_len` floats at `offset_ns`, if sound was lost.
+    fn fill_gap(
+        &mut self,
+        position: i64,
+        block_len: usize,
+        offset_ns: i128,
+        sink: &mut dyn PacketSink,
+    ) -> Result<(), RecordError> {
+        let end = position + (self.pending.len() / self.channels) as i64;
+        let late_ns = offset_ns - duration_ns(end);
+        let unexplained_ns = late_ns - self.drift_ns;
+        if unexplained_ns <= JITTER_NS {
+            let largest_step = duration_ns((block_len / self.channels) as i64) / DRIFT_TOLERANCE;
+            self.drift_ns += unexplained_ns.clamp(-largest_step, largest_step);
+            return Ok(());
+        }
+        self.drift_ns = late_ns.min(0);
+        let missing = (late_ns.max(0) * i128::from(SAMPLE_RATE) + NANOSECONDS / 2) / NANOSECONDS;
+        if missing <= LONGEST_SILENCE as i128 {
+            return self.push_silence(missing as usize, sink);
+        }
+        let skipped = missing - LONGEST_SILENCE as i128;
+        let frame_samples = self.encoder.frame_size() as usize;
+        let padding = frame_samples - self.pending.len() / self.channels;
+        self.push_silence(padding, sink)?;
+        self.position = self.position.map(|position| position + skipped as i64);
+        self.push_silence(LONGEST_SILENCE - padding, sink)
+    }
+
+    /// Encodes `samples` of silence per channel, one frame at a time.
+    fn push_silence(
+        &mut self,
+        samples: usize,
+        sink: &mut dyn PacketSink,
+    ) -> Result<(), RecordError> {
+        let frame_len = self.frame_len();
+        // A block can end between the two channels of a stereo sample.
+        let partial = self.pending.len() % self.channels;
+        let mut remaining = (samples * self.channels).saturating_sub(partial);
+        while remaining > 0 {
+            let added = remaining.min(frame_len - self.pending.len());
+            self.pending.resize(self.pending.len() + added, 0.0);
+            remaining -= added;
+            if self.pending.len() == frame_len {
+                self.encode_frame(0, sink)?;
+                self.pending.clear();
+            }
+        }
         Ok(())
     }
 
@@ -151,8 +217,15 @@ impl AudioTrack {
     }
 }
 
+fn duration_ns(samples: i64) -> i128 {
+    i128::from(samples) * NANOSECONDS / i128::from(SAMPLE_RATE)
+}
+
 impl EncodedStream for AudioTrack {
     fn context(&self) -> &codec::Context {
         &self.encoder
     }
 }
+
+#[cfg(test)]
+mod tests;

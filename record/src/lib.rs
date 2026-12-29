@@ -171,9 +171,9 @@ mod tests {
 
     #[test]
     fn records_frames_and_sound_into_an_mp4() -> Result<(), RecordError> {
-        let path = std::env::temp_dir().join(format!("crownos-camera-{}.mp4", std::process::id()));
+        let directory = tempfile::tempdir()?;
         let recording = Recording {
-            path: path.clone(),
+            path: directory.path().join("camera.mp4"),
             container: VideoContainer::Mp4,
             video: VideoSettings {
                 codec: VideoCodec::H264,
@@ -196,7 +196,6 @@ mod tests {
             .streams()
             .map(|stream| stream.parameters().medium())
             .collect();
-        std::fs::remove_file(&written)?;
         assert_eq!(
             streams,
             [
