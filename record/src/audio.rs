@@ -120,10 +120,12 @@ impl AudioTrack {
         for (target, sample) in self
             .frame
             .data_mut(0)
-            .chunks_exact_mut(size_of::<f32>())
+            .as_chunks_mut::<{ size_of::<f32>() }>()
+            .0
+            .iter_mut()
             .zip(samples)
         {
-            target.copy_from_slice(&sample.to_ne_bytes());
+            *target = sample.to_ne_bytes();
         }
         let position = self.position.unwrap_or_default();
         self.frame.set_pts(Some(position));
